@@ -1,3 +1,30 @@
+
+Skip to content
+
+    EmenegildoMarques0
+    diario-estilo-cache
+
+Repository navigation
+
+    Code
+    Issues
+    Pull requests
+    Agents
+    Actions
+    Projects
+    Wiki
+    Security and quality
+    Insights
+    Settings
+
+Sync API Cache
+Sync API Cache #4
+
+    All jobs
+    Run details
+
+Workflow file for this run
+.github/workflows/sync-cache.yml at 4811dd1
 name: Sync API Cache
 
 on:
@@ -20,20 +47,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run cache sync script
+      - name: Sync featured articles cache
+        if: ${{ vars.FEATURED_API_URL != '' }}
         env:
           API_URL: ${{ vars.FEATURED_API_URL }}
           OUTPUT_FILE: "data/featured.json"
+          MEDIA_DIR: "media"
+          MEDIA_REPLACE_FROM: "api.diariodoestilo.site"
+          MEDIA_REPLACE_TO: "api.diariodoestilo.com"
+          USER_AGENT: ${{ vars.USER_AGENT || 'Mozilla/5.0 (compatible; DiarioDoEstiloBot/1.0; +https://diariodoestilo.com)' }}
+        run: python scripts/sync_cache.py
+
+      - name: Sync all paginated articles cache
+        env:
+          API_URL: ${{ vars.ARTICLES_API_URL || 'https://api.diariodoestilo.com/api/v1/articles' }}
+          OUTPUT_FILE: "data/articles.json"
+          MEDIA_DIR: "media"
+          MEDIA_REPLACE_FROM: "api.diariodoestilo.site"
+          MEDIA_REPLACE_TO: "api.diariodoestilo.com"
+          USER_AGENT: ${{ vars.USER_AGENT || 'Mozilla/5.0 (compatible; DiarioDoEstiloBot/1.0; +https://diariodoestilo.com)' }}
         run: python scripts/sync_cache.py
 
       - name: Commit and push if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/ media/
+          mkdir -p data media
+          git add -A data media
           if git diff --staged --quiet; then
             echo "Nenhuma alteração detectada."
           else
-            git commit -m "chore(cache): update featured articles and media"
+            git commit -m "chore(cache): update articles and media"
             git push
           fi
