@@ -1,6 +1,6 @@
+from getpass import getpass
 import json
 import math
-from getpass import getpass
 import os
 import re
 import sys
@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+FEATURED_LIMIT = 20
 
 
 def load_env_file(env_path: Path) -> None:
@@ -382,19 +383,32 @@ def sanitize_slug(slug: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", slug).strip("-")
 
 
-def main() -> int:
-    load_env_file(ROOT_DIR / ".env")
-
-    # Cookie pode vir do .env (COOKIE_HEADER) ou ser inserido interactivamente.
+def resolve_cookie() -> str:
     cookie = os.environ.get("COOKIE_HEADER", "").strip()
-    if not cookie:
+    if cookie:
+        return cookie
+
+    if not sys.stdin.isatty():
+        return ""
+
+    try:
         use_cookie = input("Deseja executar com Cookie? (S/N): ").strip().lower()
         if use_cookie in {"s", "sim"}:
-            cookie = getpass("Cole o Cookie (entrada oculta): ").strip()
-            if not cookie:
+            entered = getpass("Cole o Cookie (entrada oculta): ").strip()
+            if not entered:
                 print("Aviso: Cookie vazio. Continuando sem Cookie.", file=sys.stderr)
-        elif use_cookie not in {"", "n", "nao", "não"}:
+            return entered
+        if use_cookie not in {"", "n", "nao", "não"}:
             print("Opção inválida. Continuando sem Cookie.", file=sys.stderr)
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+    return ""
+
+
+def main() -> int:
+    load_env_file(ROOT_DIR / ".env")
+    cookie = resolve_cookie()
 
     api_base_url = os.environ.get(
         "API_BASE_URL",
@@ -412,6 +426,7 @@ def main() -> int:
     max_pages = get_int_env("MAX_PAGES", 100)
     per_page_env = get_int_env("PER_PAGE", 0)
     cache_per_page_env = get_int_env("CACHE_PER_PAGE", 0)
+    featured_limit = get_int_env("FEATURED_LIMIT", FEATURED_LIMIT)
     fetch_article_details = get_bool_env("FETCH_ARTICLE_DETAILS", False)
     user_agent = os.environ.get("USER_AGENT", "DiarioDoEstiloCacheSync/1.0").strip()
     sync_token = os.environ.get("CACHE_SYNC_TOKEN", "").strip()
@@ -527,43 +542,76 @@ def main() -> int:
             if existing_slug_file.name not in valid_slug_files:
                 existing_slug_file.unlink(missing_ok=True)
 
-    # 3. Sincroniza GET /api/v1/articles/featured -> data/api/v1/articles/featured.json
-    featured_count = 0
+    # 3. Gera data/api/v1/articles/featured.json com no máximo os 20 últimos artigos
+    featured_url_prefix = f"{cdn_base_url}/{cache_root_rel}/articles/featured" if cdn_base_url else f"{cache_root_rel}/articles/featured"
+    featured_items: list[dict] = []
+    featured_payload: dict | None = None
+
     try:
-        featured_payload = fetch_json(
+        raw_featured_payload = fetch_json(
             featured_endpoint,
             timeout=http_timeout,
             user_agent=user_agent,
             sync_token=sync_token,
             cookie=cookie,
         )
-        featured_items = featured_payload.get("data")
-        if isinstance(featured_items, list):
-            for item in featured_items:
-                if isinstance(item, dict):
-                    slug = str(item.get("slug") or "").strip()
-                    if slug and slug in articles_by_slug:
-                        item["cover_image"] = articles_by_slug[slug].get("cover_image")
-                    else:
-                        new_images += rewrite_article_cover(
-                            article=item,
-                            media_rel=media_rel,
-                            media_replace_from=media_replace_from,
-                            media_replace_to=media_replace_to,
-                            image_timeout=image_timeout,
-                            user_agent=user_agent,
-                            cdn_base_url=cdn_base_url,
-                            cookie=cookie,
-                        )
-            featured_count = len(featured_items)
-            featured_payload["data"] = featured_items
-            atomic_write_json(slug_dir / "featured.json", featured_payload)
+        raw_items = raw_featured_payload.get("data")
+        if isinstance(raw_items, list) and raw_items:
+            featured_payload = raw_featured_payload
+            for item in raw_items[:featured_limit]:
+                if not isinstance(item, dict):
+                    continue
+                slug = str(item.get("slug") or "").strip()
+                if slug and slug in articles_by_slug:
+                    merged = dict(articles_by_slug[slug])
+                    merged.update(item)
+                    if articles_by_slug[slug].get("cover_image"):
+                        merged["cover_image"] = articles_by_slug[slug]["cover_image"]
+                    featured_items.append(merged)
+                else:
+                    new_images += rewrite_article_cover(
+                        article=item,
+                        media_rel=media_rel,
+                        media_replace_from=media_replace_from,
+                        media_replace_to=media_replace_to,
+                        image_timeout=image_timeout,
+                        user_agent=user_agent,
+                        cdn_base_url=cdn_base_url,
+                        cookie=cookie,
+                    )
+                    featured_items.append(item)
     except Exception as exc:
-        print(f"Aviso: falha ao consultar {featured_endpoint} ({exc}). Mantendo featured.json atual.", file=sys.stderr)
+        print(f"Aviso: falha ao consultar {featured_endpoint} ({exc}). Usando os {featured_limit} últimos artigos.", file=sys.stderr)
+
+    # Garante que sempre exista featured.json com até 20 itens recentes
+    if not featured_items:
+        featured_items = [dict(item) for item in articles[:featured_limit]]
+
+    featured_items = featured_items[:featured_limit]
+    featured_count = len(featured_items)
+
+    if isinstance(featured_payload, dict):
+        featured_payload["data"] = featured_items
+        if isinstance(featured_payload.get("meta"), dict):
+            featured_payload["meta"]["total"] = featured_count
+            featured_payload["meta"]["per_page"] = featured_limit
+            featured_payload["meta"]["last_page"] = 1
+            featured_payload["meta"]["to"] = featured_count
+    else:
+        featured_payload = build_laravel_paginated_payload(
+            page_items=featured_items,
+            current_page=1,
+            last_page=1,
+            per_page=featured_limit,
+            total=featured_count,
+            base_prefix_url=featured_url_prefix,
+        )
+
+    atomic_write_json(slug_dir / "featured.json", featured_payload)
 
     print(
         f"OK: {total} artigos ({last_page} páginas), {len(articles_by_slug)} slugs e "
-        f"{featured_count} destaques salvos em {cache_root_rel}/ ({new_images} novas imagens)."
+        f"{featured_count} destaques (máx. {featured_limit}) salvos em {cache_root_rel}/ ({new_images} novas imagens)."
     )
     return 0
 
