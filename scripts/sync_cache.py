@@ -1,5 +1,6 @@
 import json
 import math
+from getpass import getpass
 import os
 import re
 import sys
@@ -35,6 +36,13 @@ def get_int_env(name: str, default: int) -> int:
         return value if value > 0 else default
     except ValueError:
         return default
+
+
+def get_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
 
 
 def clean_url(url: str | None) -> str | None:
@@ -85,17 +93,45 @@ def resolve_cdn_base_url() -> str:
     return ""
 
 
-def fetch_json(url: str, timeout: int, user_agent: str) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": user_agent,
-            "Accept": "application/json",
-        },
-    )
+def resolve_user_agent(user_agent: str) -> str:
+    cleaned = (user_agent or "").strip()
+    if not cleaned or "DiarioDoEstiloCacheSync" in cleaned:
+        return (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    return cleaned
+
+
+def fetch_json(
+    url: str,
+    timeout: int,
+    user_agent: str,
+    sync_token: str = "",
+    cookie: str = "",
+) -> dict:
+    headers = {
+        "User-Agent": resolve_user_agent(user_agent),
+        "Accept": "application/json, text/html, */*;q=0.8",
+        "Accept-Language": "pt-PT,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://diariodoestilo.com/",
+    }
+    if sync_token:
+        headers["X-Cache-Sync-Token"] = sync_token
+    if cookie:
+        headers["Cookie"] = cookie
+
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw)
+        status = getattr(resp, "status", resp.getcode())
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise ValueError(f"Resposta vazia (HTTP {status}) em {url}")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            snippet = raw[:200].replace("\n", " ")
+            raise ValueError(f"Resposta não-JSON (HTTP {status}): {snippet!r}") from exc
 
 
 def fetch_all_articles(
@@ -104,6 +140,8 @@ def fetch_all_articles(
     user_agent: str,
     max_pages: int,
     per_page: int,
+    sync_token: str = "",
+    cookie: str = "",
 ) -> tuple[list[dict], int]:
     all_articles: list[dict] = []
     seen_ids: set[object] = set()
@@ -115,16 +153,20 @@ def fetch_all_articles(
 
     while next_url:
         if next_url in visited_urls:
-            print(f"Aviso: URL de paginação repetida ({next_url}), encerrando paginação.", file=sys.stderr)
             break
 
         page_count += 1
         if max_pages > 0 and page_count > max_pages:
-            print(f"Aviso: limite MAX_PAGES ({max_pages}) atingido.", file=sys.stderr)
             break
 
         visited_urls.add(next_url)
-        payload = fetch_json(next_url, timeout=timeout, user_agent=user_agent)
+        payload = fetch_json(
+            next_url,
+            timeout=timeout,
+            user_agent=user_agent,
+            sync_token=sync_token,
+            cookie=cookie,
+        )
         page_data = payload.get("data")
 
         if not isinstance(page_data, list):
@@ -171,10 +213,12 @@ def download_image_from_candidates(
     dest_path: Path,
     timeout: int,
     user_agent: str,
+    cookie: str = "",
 ) -> tuple[bool, str | None]:
     if dest_path.exists() and dest_path.stat().st_size > 0:
         return False, urls[0] if urls else None
 
+    effective_ua = resolve_user_agent(user_agent)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
     last_error: Exception | None = None
@@ -184,8 +228,10 @@ def download_image_from_candidates(
             req = urllib.request.Request(
                 url,
                 headers={
-                    "User-Agent": user_agent,
+                    "User-Agent": effective_ua,
                     "Accept": "image/*,*/*;q=0.8",
+                    "Referer": "https://diariodoestilo.com/",
+                    **({"Cookie": cookie} if cookie else {}),
                 },
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -202,6 +248,57 @@ def download_image_from_candidates(
                 tmp_path.unlink(missing_ok=True)
 
     raise RuntimeError(f"Todas as URLs falharam ({urls}): {last_error}")
+
+
+def rewrite_article_cover(
+    article: dict,
+    media_rel: str,
+    media_replace_from: str,
+    media_replace_to: str,
+    image_timeout: int,
+    user_agent: str,
+    cdn_base_url: str,
+    cookie: str = "",
+) -> int:
+    raw_cover = clean_url(article.get("cover_image"))
+    if not raw_cover:
+        return 0
+
+    candidate_urls = build_candidate_urls(
+        raw_cover,
+        from_host=media_replace_from,
+        to_host=media_replace_to,
+    )
+    fallback_cover_url = candidate_urls[0]
+    new_images = 0
+
+    filename = os.path.basename(raw_cover.split("?")[0])
+    if filename:
+        article_id = article.get("id", "misc")
+        rel_media_path = f"{media_rel}/{article_id}/{filename}"
+        local_media_path = ROOT_DIR / rel_media_path
+
+        try:
+            downloaded, used_url = download_image_from_candidates(
+                candidate_urls,
+                local_media_path,
+                timeout=image_timeout,
+                user_agent=user_agent,
+                cookie=cookie,
+            )
+            if downloaded:
+                new_images = 1
+            if used_url:
+                fallback_cover_url = used_url
+        except Exception as exc:
+            print(f"Aviso: não foi possível baixar {raw_cover}: {exc}", file=sys.stderr)
+
+        if local_media_path.exists() and local_media_path.stat().st_size > 0 and cdn_base_url:
+            article["cover_image"] = f"{cdn_base_url}/{rel_media_path}"
+        else:
+            article["cover_image"] = fallback_cover_url
+
+    return new_images
 
 
 def page_url(base_prefix_url: str, page: int) -> str:
@@ -281,11 +378,32 @@ def atomic_write_json(path: Path, payload: dict) -> None:
     tmp_path.replace(path)
 
 
+def sanitize_slug(slug: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", slug).strip("-")
+
+
 def main() -> int:
     load_env_file(ROOT_DIR / ".env")
 
-    api_url = os.environ.get("API_URL", "").strip()
-    output_rel = os.environ.get("OUTPUT_FILE", "data/articles.json").strip().lstrip("/")
+    # Cookie pode vir do .env (COOKIE_HEADER) ou ser inserido interactivamente.
+    cookie = os.environ.get("COOKIE_HEADER", "").strip()
+    if not cookie:
+        use_cookie = input("Deseja executar com Cookie? (S/N): ").strip().lower()
+        if use_cookie in {"s", "sim"}:
+            cookie = getpass("Cole o Cookie (entrada oculta): ").strip()
+            if not cookie:
+                print("Aviso: Cookie vazio. Continuando sem Cookie.", file=sys.stderr)
+        elif use_cookie not in {"", "n", "nao", "não"}:
+            print("Opção inválida. Continuando sem Cookie.", file=sys.stderr)
+
+    api_base_url = os.environ.get(
+        "API_BASE_URL",
+        os.environ.get("API_URL", "https://api.diariodoestilo.com/api/v1"),
+    ).strip().rstrip("/")
+    if api_base_url.endswith("/articles"):
+        api_base_url = api_base_url[: -len("/articles")]
+
+    cache_root_rel = os.environ.get("CACHE_ROOT_DIR", "data/api/v1").strip().strip("/")
     media_rel = os.environ.get("MEDIA_DIR", "media").strip().strip("/") or "media"
     media_replace_from = os.environ.get("MEDIA_REPLACE_FROM", "api.diariodoestilo.site").strip()
     media_replace_to = os.environ.get("MEDIA_REPLACE_TO", "api.diariodoestilo.com").strip()
@@ -294,23 +412,27 @@ def main() -> int:
     max_pages = get_int_env("MAX_PAGES", 100)
     per_page_env = get_int_env("PER_PAGE", 0)
     cache_per_page_env = get_int_env("CACHE_PER_PAGE", 0)
+    fetch_article_details = get_bool_env("FETCH_ARTICLE_DETAILS", False)
     user_agent = os.environ.get("USER_AGENT", "DiarioDoEstiloCacheSync/1.0").strip()
+    sync_token = os.environ.get("CACHE_SYNC_TOKEN", "").strip()
     cdn_base_url = resolve_cdn_base_url()
 
-    if not api_url:
-        print("Erro: defina a variável de ambiente API_URL.", file=sys.stderr)
-        return 1
+    articles_endpoint = f"{api_base_url}/articles"
+    featured_endpoint = f"{api_base_url}/articles/featured"
 
+    # 1. Sincroniza GET /api/v1/articles (paginado)
     try:
         articles, api_per_page = fetch_all_articles(
-            initial_url=api_url,
+            initial_url=articles_endpoint,
             timeout=http_timeout,
             user_agent=user_agent,
             max_pages=max_pages,
             per_page=per_page_env,
+            sync_token=sync_token,
+            cookie=cookie,
         )
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-        print(f"Aviso: falha ao paginar API ({exc}). Mantendo cache atual.", file=sys.stderr)
+        print(f"Aviso: falha ao paginar {articles_endpoint} ({exc}). Mantendo cache atual.", file=sys.stderr)
         return 0
 
     if not articles:
@@ -318,54 +440,31 @@ def main() -> int:
         return 0
 
     new_images = 0
+    articles_by_slug: dict[str, dict] = {}
     for article in articles:
-        raw_cover = clean_url(article.get("cover_image"))
-        if not raw_cover:
-            continue
-
-        candidate_urls = build_candidate_urls(
-            raw_cover,
-            from_host=media_replace_from,
-            to_host=media_replace_to,
+        new_images += rewrite_article_cover(
+            article=article,
+            media_rel=media_rel,
+            media_replace_from=media_replace_from,
+            media_replace_to=media_replace_to,
+            image_timeout=image_timeout,
+            user_agent=user_agent,
+            cdn_base_url=cdn_base_url,
+            cookie=cookie,
         )
-        fallback_cover_url = candidate_urls[0]
+        slug = str(article.get("slug") or "").strip()
+        if slug:
+            articles_by_slug[slug] = article
 
-        filename = os.path.basename(raw_cover.split("?")[0])
-        if filename:
-            article_id = article.get("id", "misc")
-            rel_media_path = f"{media_rel}/{article_id}/{filename}"
-            local_media_path = ROOT_DIR / rel_media_path
-
-            try:
-                downloaded, used_url = download_image_from_candidates(
-                    candidate_urls,
-                    local_media_path,
-                    timeout=image_timeout,
-                    user_agent=user_agent,
-                )
-                if downloaded:
-                    new_images += 1
-                if used_url:
-                    fallback_cover_url = used_url
-            except Exception as exc:
-                print(f"Aviso: não foi possível baixar {raw_cover}: {exc}", file=sys.stderr)
-
-            # Mantém o próprio campo 'cover_image' apontando para o CDN quando o arquivo existir
-            if local_media_path.exists() and local_media_path.stat().st_size > 0 and cdn_base_url:
-                article["cover_image"] = f"{cdn_base_url}/{rel_media_path}"
-            else:
-                article["cover_image"] = fallback_cover_url
-
-    # Deriva o prefixo a partir de OUTPUT_FILE (ex: "data/articles.json" -> "data/articles")
-    output_path = ROOT_DIR / output_rel
-    base_prefix_rel = output_rel[:-5] if output_rel.endswith(".json") else output_rel
+    # Gera data/api/v1/articles-page-1.json .. articles-page-N.json
+    cache_root_dir = ROOT_DIR / cache_root_rel
+    base_prefix_rel = f"{cache_root_rel}/articles"
     base_prefix_url = f"{cdn_base_url}/{base_prefix_rel}" if cdn_base_url else base_prefix_rel
 
     per_page = cache_per_page_env if cache_per_page_env > 0 else api_per_page
     total = len(articles)
     last_page = max(1, math.ceil(total / per_page))
 
-    # 1. Gera cada arquivo de página (ex: data/articles-page-1.json, data/articles-page-2.json, ...)
     for page in range(1, last_page + 1):
         start = (page - 1) * per_page
         end = start + per_page
@@ -380,27 +479,91 @@ def main() -> int:
         )
         atomic_write_json(ROOT_DIR / f"{base_prefix_rel}-page-{page}.json", page_payload)
 
-    # 2. Remove arquivos de página antigos excedentes caso o total diminua
-    prefix_name = Path(base_prefix_rel).name
-    for existing_file in output_path.parent.glob(f"{prefix_name}-page-*.json"):
-        match = re.fullmatch(rf"{re.escape(prefix_name)}-page-(\d+)\.json", existing_file.name)
+    for existing_file in cache_root_dir.glob("articles-page-*.json"):
+        match = re.fullmatch(r"articles-page-(\d+)\.json", existing_file.name)
         if match and int(match.group(1)) > last_page:
             existing_file.unlink(missing_ok=True)
 
-    # 3. Salva também o arquivo completo (ex: data/articles.json) no mesmo contrato
-    full_payload = build_laravel_paginated_payload(
-        page_items=articles,
-        current_page=1,
-        last_page=1,
-        per_page=total,
-        total=total,
-        base_prefix_url=base_prefix_url,
-    )
-    atomic_write_json(output_path, full_payload)
+    # 2. Gera GET /api/v1/articles/{slug} -> data/api/v1/articles/{slug}.json
+    slug_dir = cache_root_dir / "articles"
+    valid_slug_files: set[str] = {"featured.json"}
+
+    for slug, summary_article in articles_by_slug.items():
+        safe_slug = sanitize_slug(slug)
+        if not safe_slug:
+            continue
+
+        detail_article = summary_article
+        if fetch_article_details:
+            try:
+                detail_payload = fetch_json(
+                    f"{articles_endpoint}/{slug}",
+                    timeout=http_timeout,
+                    user_agent=user_agent,
+                    sync_token=sync_token,
+                    cookie=cookie,
+                )
+                if isinstance(detail_payload.get("data"), dict):
+                    detail_article = detail_payload["data"]
+                    new_images += rewrite_article_cover(
+                        article=detail_article,
+                        media_rel=media_rel,
+                        media_replace_from=media_replace_from,
+                        media_replace_to=media_replace_to,
+                        image_timeout=image_timeout,
+                        user_agent=user_agent,
+                        cdn_base_url=cdn_base_url,
+                        cookie=cookie,
+                    )
+            except Exception as exc:
+                print(f"Aviso: falha ao buscar detalhe de '{slug}', usando resumo: {exc}", file=sys.stderr)
+
+        filename = f"{safe_slug}.json"
+        valid_slug_files.add(filename)
+        atomic_write_json(slug_dir / filename, {"data": detail_article})
+
+    if slug_dir.exists():
+        for existing_slug_file in slug_dir.glob("*.json"):
+            if existing_slug_file.name not in valid_slug_files:
+                existing_slug_file.unlink(missing_ok=True)
+
+    # 3. Sincroniza GET /api/v1/articles/featured -> data/api/v1/articles/featured.json
+    featured_count = 0
+    try:
+        featured_payload = fetch_json(
+            featured_endpoint,
+            timeout=http_timeout,
+            user_agent=user_agent,
+            sync_token=sync_token,
+            cookie=cookie,
+        )
+        featured_items = featured_payload.get("data")
+        if isinstance(featured_items, list):
+            for item in featured_items:
+                if isinstance(item, dict):
+                    slug = str(item.get("slug") or "").strip()
+                    if slug and slug in articles_by_slug:
+                        item["cover_image"] = articles_by_slug[slug].get("cover_image")
+                    else:
+                        new_images += rewrite_article_cover(
+                            article=item,
+                            media_rel=media_rel,
+                            media_replace_from=media_replace_from,
+                            media_replace_to=media_replace_to,
+                            image_timeout=image_timeout,
+                            user_agent=user_agent,
+                            cdn_base_url=cdn_base_url,
+                            cookie=cookie,
+                        )
+            featured_count = len(featured_items)
+            featured_payload["data"] = featured_items
+            atomic_write_json(slug_dir / "featured.json", featured_payload)
+    except Exception as exc:
+        print(f"Aviso: falha ao consultar {featured_endpoint} ({exc}). Mantendo featured.json atual.", file=sys.stderr)
 
     print(
-        f"OK: {total} artigos salvos em {output_rel} e em {last_page} páginas "
-        f"({base_prefix_rel}-page-1..{last_page}.json) ({new_images} novas imagens)."
+        f"OK: {total} artigos ({last_page} páginas), {len(articles_by_slug)} slugs e "
+        f"{featured_count} destaques salvos em {cache_root_rel}/ ({new_images} novas imagens)."
     )
     return 0
 
