@@ -1,30 +1,3 @@
-
-Skip to content
-
-    EmenegildoMarques0
-    diario-estilo-cache
-
-Repository navigation
-
-    Code
-    Issues
-    Pull requests
-    Agents
-    Actions
-    Projects
-    Wiki
-    Security and quality
-    Insights
-    Settings
-
-Sync API Cache
-Sync API Cache #4
-
-    All jobs
-    Run details
-
-Workflow file for this run
-.github/workflows/sync-cache.yml at 4811dd1
 name: Sync API Cache
 
 on:
@@ -56,6 +29,7 @@ jobs:
           MEDIA_REPLACE_FROM: "api.diariodoestilo.site"
           MEDIA_REPLACE_TO: "api.diariodoestilo.com"
           USER_AGENT: ${{ vars.USER_AGENT || 'Mozilla/5.0 (compatible; DiarioDoEstiloBot/1.0; +https://diariodoestilo.com)' }}
+          CACHE_SYNC_TOKEN: ${{ secrets.CACHE_SYNC_TOKEN }}
         run: python scripts/sync_cache.py
 
       - name: Sync all paginated articles cache
@@ -66,6 +40,7 @@ jobs:
           MEDIA_REPLACE_FROM: "api.diariodoestilo.site"
           MEDIA_REPLACE_TO: "api.diariodoestilo.com"
           USER_AGENT: ${{ vars.USER_AGENT || 'Mozilla/5.0 (compatible; DiarioDoEstiloBot/1.0; +https://diariodoestilo.com)' }}
+          CACHE_SYNC_TOKEN: ${{ secrets.CACHE_SYNC_TOKEN }}
         run: python scripts/sync_cache.py
 
       - name: Commit and push if changed
